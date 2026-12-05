@@ -232,7 +232,9 @@ class IntelbrasClient:
         """UserID sozinho já basta pra apagar, sem precisar do ID interno. Remove a pessoa
         inteira (face + cartão) — pra remover só o cartão, use delete_card."""
         res = self.call("user", "del", {"item": [{"UserID": employee_no}]})
-        if res.get("retcode") != 0:
+        # Ja nao esta no terminal (apagado antes ou nunca gravado): o objetivo da remocao foi
+        # atingido. Sem isso a revogacao ficava 'revoking' para sempre (caso real 04/12, Z).
+        if res.get("retcode") != 0 and "not exist" not in str(res.get("message") or "").lower():
             raise FaceProvisioningError(f"falha ao apagar usuário {employee_no}: {res.get('message')}")
 
     def clear_all_users(self) -> None:

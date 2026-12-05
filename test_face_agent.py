@@ -1666,6 +1666,24 @@ class IntelbrasDoorlogNameTest(unittest.TestCase):
         self.assertEqual([e["device_name"] for e in events], [None] * 5)
 
 
+class IntelbrasDeleteUserTest(unittest.TestCase):
+    """Caso real 04/12 (Z): rosto ja fora do terminal devolvia 'User not exist' e a revogacao
+    ficava 'revoking' para sempre. Apagar quem nao existe = removido; outros erros seguem erro."""
+    def _client(self):
+        return IntelbrasClient(IntelbrasTerminal(host="10.0.0.1", port=80, username="admin", password="pw"))
+
+    @patch("face_agent.intelbras_client.requests.post")
+    def test_usuario_inexistente_conta_como_removido(self, mock_post):
+        mock_post.return_value = MagicMock(status_code=200, json=lambda: {"retcode": 1, "message": "User not exist"})
+        self._client().delete_user_info("566521958")  # nao lanca
+
+    @patch("face_agent.intelbras_client.requests.post")
+    def test_outro_erro_continua_falha(self, mock_post):
+        mock_post.return_value = MagicMock(status_code=200, json=lambda: {"retcode": 1, "message": "Device busy"})
+        with self.assertRaises(FaceProvisioningError):
+            self._client().delete_user_info("566521958")
+
+
 class IntelbrasGetUserNameTest(unittest.TestCase):
     def _client(self):
         return IntelbrasClient(IntelbrasTerminal(host="10.0.0.1", port=80, username="admin", password="pw"))

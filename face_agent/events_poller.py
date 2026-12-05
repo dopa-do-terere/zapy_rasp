@@ -537,12 +537,12 @@ class EventsPoller:
 
         def run():
             falhas = 0
-            fora = False
+            fora = None  # None = ainda nao avisou: a primeira consulta boa avisa "respondendo"
             while not stop.is_set():
                 try:
                     events = self.poll_once()
                     falhas = 0
-                    if fora:
+                    if fora is not False:
                         fora = False
                         avisar(True, None)
                     if events:
@@ -550,7 +550,7 @@ class EventsPoller:
                 except Exception as e:
                     falhas += 1
                     logger.exception("events_poller (%s): falha no ciclo de poll (%d seguidas)", self._terminal_id, falhas)
-                    if not fora and falhas >= down_after:
+                    if fora is not True and falhas >= down_after:
                         fora = True
                         avisar(False, str(e)[:200])
                 stop.wait(timeout=poll_wait(interval_seconds, falhas))

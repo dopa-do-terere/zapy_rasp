@@ -1771,7 +1771,7 @@ class EventsPollerTest(unittest.TestCase):
         def fetch(_cursor):
             if not resultados:
                 fim.set()
-                raise RuntimeError("acabou")
+                return [], PollCursor(terminal_id="t1")  # segue respondendo ate o stop
             r = resultados.pop(0)
             if isinstance(r, Exception):
                 raise r
@@ -1784,6 +1784,26 @@ class EventsPollerTest(unittest.TestCase):
             stop.set()
         self.assertEqual(avisos[0], (False, "timeout"))
         self.assertEqual(avisos[1], (True, None))
+        self.assertEqual(len(avisos), 2)
+
+    def test_health_avisa_respondendo_na_primeira_consulta_boa(self):
+        store = MagicMock()
+        store.get_cursor.return_value = None
+        fim = threading.Event()
+        chamadas = []
+
+        def fetch(_cursor):
+            chamadas.append(1)
+            if len(chamadas) >= 3:
+                fim.set()
+            return [], PollCursor(terminal_id="t1")
+
+        avisos = []
+        with patch("face_agent.events_poller.poll_wait", return_value=0):
+            _, stop = EventsPoller(store, "t1", fetch).start(lambda e: None, on_health=lambda ok, err: avisos.append((ok, err)))
+            fim.wait(timeout=5)
+            stop.set()
+        self.assertEqual(avisos, [(True, None)])
 
 
 

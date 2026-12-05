@@ -41,7 +41,9 @@ logger = logging.getLogger(__name__)
 # EventsPoller. "face_clients"/"uhf_clients" são os mesmos dicts de sempre (criados uma
 # vez, sobrevivem a reconexões — só reapontam aqui uma vez). "emit" é reatribuído a cada
 # reconexão (fecha sobre o `sio` da vez); None enquanto não há conexão ativa ainda.
-_bridge: dict[str, object] = {"face_clients": None, "uhf_clients": None, "emit": None}
+_bridge: dict[str, object] = {"face_clients": None, "uhf_clients": None, "emit": None, "health": None}
+# Ultimo estado de cada terminal facial (respondendo ou nao), reenviado ao servidor a cada conexao.
+terminal_health: dict[str, dict] = {}
 
 
 def _local_controlid_client(terminal_id: str):
@@ -141,7 +143,7 @@ def submit_controlid_event(terminal_id: str, payload: dict, remote_addr: str | N
 # aparecer na coluna "Firmware" do painel ZAccess em vez do default estático '1.0.0'
 # do model (Device.metadata.firmware nunca era atualizado, mostrava sempre o mesmo
 # valor não importa o que estivesse rodando de verdade). Bump manual a cada release.
-ZAPY_VERSION = "1.12.0"
+ZAPY_VERSION = "1.13.0"
 
 NAMESPACE = "/devices"
 HEARTBEAT_INTERVAL = 30  # telemetria periódica (liveness = ping nativo Socket.IO)
@@ -218,6 +220,12 @@ def run_zaccess_client(
             session_started = time.monotonic()
             logger.info("ZAccess: conectado ao servidor %s", server_url)
             emit_heartbeat()
+            # Servidor perde o estado dos terminais quando o zapy cai: reenvia o que se sabe.
+            for state in list(terminal_health.values()):
+                try:
+                    sio.emit("face:terminal-health", state, namespace=NAMESPACE)
+                except Exception:
+                    pass
 
         @sio.event(namespace=NAMESPACE)
         def connect_error(data):
@@ -307,6 +315,29 @@ def run_zaccess_client(
 
         _bridge["emit"] = _emit_identified_events  # reatribuído a cada reconexão, fecha sobre o `sio` da vez
 
+        def _emit_health(state):
+            try:
+                if sio.connected:
+                    sio.emit("face:terminal-health", state, namespace=NAMESPACE)
+            except Exception:
+                pass
+
+        _bridge["health"] = _emit_health
+
+        def _on_health_for(tid):
+            def on_health(online, erro):
+                state = {"terminalId": tid, "online": bool(online), "error": erro,
+                         "since": datetime.now(timezone.utc).isoformat()}
+                terminal_health[tid] = state
+                if online:
+                    logger.info("ZAccess: terminal facial %s voltou a responder", tid)
+                else:
+                    logger.warning("ZAccess: terminal facial %s sem resposta - %s", tid, erro)
+                send = _bridge.get("health")
+                if send:
+                    send(state)
+            return on_health
+
         def _sync_event_pollers():
             """(Re)inicia um EventsPoller por terminal facial configurado, parando os que
             saíram da config (ex.: terminal removido no painel). Control iD entra por poll
@@ -318,6 +349,7 @@ def run_zaccess_client(
                 if event_pollers[tid][2] is not face_clients.get(tid):
                     _, stop_evt, _ = event_pollers.pop(tid)
                     stop_evt.set()
+                    terminal_health.pop(tid, None)
 
             for tid, client in face_clients.items():
                 if tid in event_pollers:
@@ -326,7 +358,8 @@ def run_zaccess_client(
                 if fetch is None:
                     continue
                 poller = EventsPoller(local_store, tid, fetch)
-                thread, stop_evt = poller.start(_emit_identified_events, interval_seconds=FACE_EVENTS_POLL_INTERVAL)
+                thread, stop_evt = poller.start(_emit_identified_events, interval_seconds=FACE_EVENTS_POLL_INTERVAL,
+                                                on_health=_on_health_for(tid))
                 event_pollers[tid] = (thread, stop_evt, client)
 
         # ---- Avisos dos moradores para a portaria (Cockpit) ----

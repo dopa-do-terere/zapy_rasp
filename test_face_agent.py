@@ -1761,6 +1761,30 @@ class EventsPollerTest(unittest.TestCase):
         self.assertEqual(poll_wait(15, 3), 120)
         self.assertEqual(poll_wait(15, 10), 600)  # teto de 10 min: senha errada nao trava o aparelho
 
+    def test_health_avisa_so_depois_de_3_falhas_e_quando_volta(self):
+        # Caso real 03/12: hall interno do Z fora da rede. Uma falha solta nao alarma.
+        store = MagicMock()
+        store.get_cursor.return_value = None
+        resultados = [OSError("timeout")] * 4 + [([], PollCursor(terminal_id="t1"))] * 2
+        fim = threading.Event()
+
+        def fetch(_cursor):
+            if not resultados:
+                fim.set()
+                raise RuntimeError("acabou")
+            r = resultados.pop(0)
+            if isinstance(r, Exception):
+                raise r
+            return r
+
+        avisos = []
+        with patch("face_agent.events_poller.poll_wait", return_value=0):
+            _, stop = EventsPoller(store, "t1", fetch).start(lambda e: None, on_health=lambda ok, err: avisos.append((ok, err)))
+            fim.wait(timeout=5)
+            stop.set()
+        self.assertEqual(avisos[0], (False, "timeout"))
+        self.assertEqual(avisos[1], (True, None))
+
 
 
 class MakeEventsFetchTest(unittest.TestCase):
@@ -1879,7 +1903,7 @@ class LocalEventPollersTest(unittest.TestCase):
                      "time": datetime.now(_BR_TZ).isoformat(), "direction": "in", "success": True,
                      "source": "face", "picture_url": "/pic/1"}
 
-            def fake_start(self_poller, on_events, *, interval_seconds):
+            def fake_start(self_poller, on_events, *, interval_seconds, **_):
                 on_events(self_poller.poll_once())  # síncrono, sem thread
                 return None, threading.Event()
 

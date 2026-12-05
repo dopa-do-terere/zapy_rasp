@@ -518,23 +518,41 @@ class EventsPoller:
         self._store.set_cursor(next_cursor)
         return events
 
-    def start(self, on_events, *, interval_seconds: float = 10.0):
+    def start(self, on_events, *, interval_seconds: float = 10.0, on_health=None, down_after: int = 3):
         """Roda poll_once em loop numa thread daemon, chamando on_events(events)
         a cada ciclo com o que for novo. Retorna (thread, stop_event) — quem
-        chama guarda o stop_event e faz .set() nele pra parar a thread."""
+        chama guarda o stop_event e faz .set() nele pra parar a thread.
+
+        on_health(online, erro): avisa quando o terminal para de responder (depois de
+        `down_after` falhas seguidas, para nao alarmar com uma falha solta) e quando volta."""
         stop = threading.Event()
+
+        def avisar(online, erro):
+            if on_health is None:
+                return
+            try:
+                on_health(online, erro)
+            except Exception:
+                logger.exception("events_poller (%s): aviso de saude falhou", self._terminal_id)
 
         def run():
             falhas = 0
+            fora = False
             while not stop.is_set():
                 try:
                     events = self.poll_once()
                     falhas = 0
+                    if fora:
+                        fora = False
+                        avisar(True, None)
                     if events:
                         on_events(events)
-                except Exception:
+                except Exception as e:
                     falhas += 1
                     logger.exception("events_poller (%s): falha no ciclo de poll (%d seguidas)", self._terminal_id, falhas)
+                    if not fora and falhas >= down_after:
+                        fora = True
+                        avisar(False, str(e)[:200])
                 stop.wait(timeout=poll_wait(interval_seconds, falhas))
 
         thread = threading.Thread(target=run, daemon=True)

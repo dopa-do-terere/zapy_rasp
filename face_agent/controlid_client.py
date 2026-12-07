@@ -218,6 +218,10 @@ class _ControlIdBaseClient:
         res = self._call("/create_objects.fcgi", json_body={
             "object": "user_groups", "values": [{"user_id": user_id, "group_id": self.terminal.group_id}],
         })
+        # Ja associado (a consulta acima nao enxergou em alguns firmwares): e o que se queria.
+        # Caso real 07/12 (Mercadinho): reenvio de 7 cadastros falhou com este UNIQUE.
+        if res.status_code == 400 and "UNIQUE constraint failed: user_groups" in (res.text or ""):
+            return
         if not (200 <= res.status_code < 300):
             raise FaceProvisioningError(
                 f"usuário {employee_no} criado mas falhou ao associar ao grupo {self.terminal.group_id} "

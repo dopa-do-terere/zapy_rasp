@@ -616,6 +616,38 @@ class ControlIdEventsTest(unittest.TestCase):
         self.assertEqual(body["where"], {"access_logs": {"id": {">": 6}}})
 
 
+class ControlIdJoinGroupTest(unittest.TestCase):
+    """Caso real 07/12 (Mercadinho): usuario ja no grupo, consulta nao enxergou, create_objects
+    deu UNIQUE e o reenvio dos 7 cadastros falhou. Duplicidade = ja associado."""
+    def _client(self):
+        return ControlIdClient(ControlIdTerminal(host="10.0.0.4", port=80, username="admin", password="pw", group_id=1))
+
+    @patch("face_agent.controlid_client.requests.post")
+    def test_unique_no_grupo_conta_como_associado(self, mock_post):
+        mock_post.side_effect = [
+            MagicMock(status_code=200, json=lambda: {"session": "s"}),
+            MagicMock(status_code=200, json=lambda: {"user_groups": []}),
+            MagicMock(status_code=400, text='{"error":"constraint failed: UNIQUE constraint failed: user_groups.user_id, user_groups.group_id","code":1}'),
+            # _call refaz o login e tenta uma vez mais em qualquer nao-2xx
+            MagicMock(status_code=200, json=lambda: {"session": "s2"}),
+            MagicMock(status_code=400, text='{"error":"constraint failed: UNIQUE constraint failed: user_groups.user_id, user_groups.group_id","code":1}'),
+        ]
+        self._client()._join_group(42, "893363209")  # nao lanca
+
+    @patch("face_agent.controlid_client.requests.post")
+    def test_outro_erro_no_grupo_continua_falha(self, mock_post):
+        mock_post.side_effect = [
+            MagicMock(status_code=200, json=lambda: {"session": "s"}),
+            MagicMock(status_code=200, json=lambda: {"user_groups": []}),
+            MagicMock(status_code=400, text='{"error":"group not found","code":1}'),
+            # _call refaz o login e tenta uma vez mais em qualquer nao-2xx
+            MagicMock(status_code=200, json=lambda: {"session": "s2"}),
+            MagicMock(status_code=400, text='{"error":"group not found","code":1}'),
+        ]
+        with self.assertRaises(FaceProvisioningError):
+            self._client()._join_group(42, "893363209")
+
+
 class ControlIdUhfClientTest(unittest.TestCase):
     def _client(self):
         return ControlIdUhfClient(ControlIdTerminal(host="10.0.0.5", port=80, username="admin", password="pw"))

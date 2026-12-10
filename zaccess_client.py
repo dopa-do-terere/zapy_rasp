@@ -143,7 +143,7 @@ def submit_controlid_event(terminal_id: str, payload: dict, remote_addr: str | N
 # aparecer na coluna "Firmware" do painel ZAccess em vez do default estático '1.0.0'
 # do model (Device.metadata.firmware nunca era atualizado, mostrava sempre o mesmo
 # valor não importa o que estivesse rodando de verdade). Bump manual a cada release.
-ZAPY_VERSION = "1.14.0"
+ZAPY_VERSION = "1.14.1"
 
 NAMESPACE = "/devices"
 HEARTBEAT_INTERVAL = 30  # telemetria periódica (liveness = ping nativo Socket.IO)
@@ -263,6 +263,11 @@ def run_zaccess_client(
             session_started = time.monotonic()
             logger.info("ZAccess: conectado ao servidor %s", server_url)
             emit_heartbeat()
+            # Saude logo ao (re)conectar: o aviso de online no Discord espera por ela ate 10 s.
+            try:
+                sio.emit("device:health-update", collect_health(local_store.db_path), namespace=NAMESPACE)
+            except Exception as e:
+                logger.warning("ZAccess: envio de saúde falhou - %s", e)
             # Servidor perde o estado dos terminais quando o zapy cai: reenvia o que se sabe.
             for state in list(terminal_health.values()):
                 try:
@@ -1200,13 +1205,13 @@ def run_zaccess_client(
                         logger.exception("ZAccess: falha no checkpoint do banco local")
 
         def heartbeat_loop():
-            last_health = None
+            last_health = time.monotonic()  # a primeira sai no connect()
             while not heartbeat_stop.is_set():
                 if not sio.connected:
                     if heartbeat_stop.wait(timeout=HEARTBEAT_INTERVAL):
                         break
                     continue
-                if last_health is None or time.monotonic() - last_health >= HEALTH_INTERVAL:
+                if time.monotonic() - last_health >= HEALTH_INTERVAL:
                     last_health = time.monotonic()
                     try:
                         sio.emit("device:health-update", collect_health(local_store.db_path), namespace=NAMESPACE)

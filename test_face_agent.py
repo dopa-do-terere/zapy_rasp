@@ -1045,6 +1045,22 @@ class LocalStoreTest(unittest.TestCase):
             if os.path.exists(self._path + suffix):
                 os.remove(self._path + suffix)
 
+    def test_failed_write_rolls_back_and_wal_can_be_truncated(self):
+        # Escrita que falha no meio não pode deixar transação aberta: era o que travava o
+        # checkpoint e deixava o WAL crescer sem limite.
+        self.store.upsert_roster("t1", "1", "A", JPEG, None)
+        self.store._conn.execute("DROP TABLE picture_purge")  # 2o comando do purge falha depois do 1o UPDATE
+        with self.assertRaises(sqlite3.OperationalError):
+            self.store.purge_pictures()
+        self.assertFalse(self.store._conn.in_transaction)
+        other = LocalStore(self._path)  # outra conexão (app.py e zaccess_client abrem a sua)
+        try:
+            other.upsert_roster("t1", "2", "B", JPEG, None)
+            self.assertEqual(self.store.checkpoint()[0], 0)
+            self.assertEqual(os.path.getsize(self._path + "-wal"), 0)
+        finally:
+            other.close()
+
     def test_roster_upsert_list_set_enrolled_remove(self):
         self.store.upsert_roster("t1", "123", "Fulano", JPEG, {"enabled": True, "startTime": "08:00", "endTime": "18:00"})
         entries = self.store.list_by_terminal("t1")
@@ -1138,6 +1154,12 @@ class LocalStoreTest(unittest.TestCase):
 
             def __getattr__(self, name):
                 return getattr(self._c, name)
+
+            def __enter__(self):
+                return self._c.__enter__()
+
+            def __exit__(self, *exc):
+                return self._c.__exit__(*exc)
 
         fd, path = tempfile.mkstemp(suffix=".sqlite3")
         os.close(fd)
@@ -2617,6 +2639,25 @@ class Go2rtcInstallScriptsTest(unittest.TestCase):
         import subprocess
         res = subprocess.run(["bash", "-n", os.path.join(self.ROOT, "install.sh")], capture_output=True, text=True)
         self.assertEqual(res.returncode, 0, res.stderr)
+
+class CollectHealthTest(unittest.TestCase):
+    def test_reports_disk_db_and_wal_sizes(self):
+        with tempfile.TemporaryDirectory() as d:
+            db = os.path.join(d, "face_agent.sqlite3")
+            with open(db, "wb") as f:
+                f.write(b"x" * 100)
+            with open(db + "-wal", "wb") as f:
+                f.write(b"x" * 40)
+            h = zaccess_client.collect_health(db)
+        self.assertEqual(h["db"], {"bytes": 100, "walBytes": 40})
+        self.assertGreater(h["disk"]["total"], 0)
+        self.assertLessEqual(h["disk"]["free"], h["disk"]["total"])
+        self.assertEqual(h["version"], zaccess_client.ZAPY_VERSION)
+
+    def test_missing_db_reports_zero(self):
+        h = zaccess_client.collect_health("/nao/existe/face_agent.sqlite3")
+        self.assertEqual(h["db"], {"bytes": 0, "walBytes": 0})
+
 
 if __name__ == "__main__":
     unittest.main()

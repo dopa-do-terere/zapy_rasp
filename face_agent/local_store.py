@@ -163,7 +163,11 @@ class LocalStore:
 
     def __init__(self, db_path: str = DEFAULT_DB_PATH):
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        self.db_path = db_path
+        # timeout: espera o lock de outra conexão em vez de falhar na hora. Cada operação
+        # roda em `with self._lock, self._conn:` (commit ou rollback): transação esquecida
+        # aberta depois de um erro travava o checkpoint e o WAL chegou a 10 GB (Z Convivence).
+        self._conn = sqlite3.connect(db_path, check_same_thread=False, timeout=30)
         if self._conn.execute("PRAGMA auto_vacuum").fetchone()[0] != 2:
             # ponytail: migração única pra INCREMENTAL (purge_pictures devolve o espaço com
             # incremental_vacuum). O VACUUM precisa de espaço livre ~ tamanho do banco; banco
@@ -176,12 +180,20 @@ class LocalStore:
             except sqlite3.Error as e:
                 logger.warning("LocalStore: migração auto_vacuum=INCREMENTAL falhou, seguindo sem - %s", e)
         self._conn.execute("PRAGMA journal_mode=WAL")
+        # Depois de cada checkpoint completo o WAL volta a no máximo 64 MB no disco.
+        self._conn.execute("PRAGMA journal_size_limit=67108864")
         _ensure_card_roster_schema(self._conn)
         self._conn.executescript(_SCHEMA)
         _ensure_column(self._conn, "events", "picture", "BLOB")
         _ensure_column(self._conn, "events", "device_name", "TEXT")
         _ensure_column(self._conn, "roster", "pending_ack_person_id", "TEXT")
         self._conn.commit()
+
+    def checkpoint(self) -> tuple:
+        """Copia o WAL para o banco e zera o arquivo. (busy, páginas no WAL, copiadas):
+        busy=1 = alguma conexão ainda lendo/escrevendo, tenta de novo na próxima."""
+        with self._lock:
+            return tuple(self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone())
 
     def close(self) -> None:
         with self._lock:
@@ -191,7 +203,7 @@ class LocalStore:
 
     def upsert_roster(self, terminal_id: str, employee_no: str, name: str, jpeg: bytes,
                        access_schedule: Optional[dict], pending_ack_person_id: Optional[str] = None) -> None:
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.execute(
                 """
                 INSERT INTO roster (terminal_id, employee_no, name, jpeg, access_schedule, enrolled, pending_ack_person_id)
@@ -206,7 +218,7 @@ class LocalStore:
             self._conn.commit()
 
     def clear_pending_ack(self, terminal_id: str, employee_no: str) -> None:
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.execute(
                 "UPDATE roster SET pending_ack_person_id = NULL WHERE terminal_id = ? AND employee_no = ?",
                 (terminal_id, employee_no),
@@ -215,7 +227,7 @@ class LocalStore:
 
     def schedule_picture_purge(self, terminal_id: str, employee_no: str, purge_after: str) -> None:
         """Agenda o apagamento das fotos de evento da pessoa (ISO UTC); upsert."""
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.execute(
                 "INSERT INTO picture_purge (terminal_id, employee_no, purge_after) VALUES (?, ?, ?) "
                 "ON CONFLICT(terminal_id, employee_no) DO UPDATE SET purge_after = excluded.purge_after",
@@ -224,7 +236,7 @@ class LocalStore:
             self._conn.commit()
 
     def set_enrolled(self, terminal_id: str, employee_no: str, enrolled: bool) -> None:
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.execute(
                 "UPDATE roster SET enrolled = ? WHERE terminal_id = ? AND employee_no = ?",
                 (1 if enrolled else 0, terminal_id, employee_no),
@@ -232,7 +244,7 @@ class LocalStore:
             self._conn.commit()
 
     def list_by_terminal(self, terminal_id: str) -> list[RosterEntry]:
-        with self._lock:
+        with self._lock, self._conn:
             rows = self._conn.execute(
                 "SELECT terminal_id, employee_no, name, jpeg, access_schedule, enrolled, pending_ack_person_id "
                 "FROM roster WHERE terminal_id = ?",
@@ -248,7 +260,7 @@ class LocalStore:
         ]
 
     def remove_roster(self, terminal_id: str, employee_no: str) -> None:
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.execute(
                 "DELETE FROM roster WHERE terminal_id = ? AND employee_no = ?", (terminal_id, employee_no)
             )
@@ -258,7 +270,7 @@ class LocalStore:
         """Nome cadastrado — usado pra casar um evento com quem passou. `None` também
         cobre "sem foto de cadastro" (jpeg é NOT NULL no roster, então achar a linha
         já garante que a foto existe)."""
-        with self._lock:
+        with self._lock, self._conn:
             row = self._conn.execute(
                 "SELECT name FROM roster WHERE terminal_id = ? AND employee_no = ?",
                 (terminal_id, employee_no),
@@ -266,7 +278,7 @@ class LocalStore:
         return row[0] if row else None
 
     def get_photo(self, terminal_id: str, employee_no: str) -> Optional[bytes]:
-        with self._lock:
+        with self._lock, self._conn:
             row = self._conn.execute(
                 "SELECT jpeg FROM roster WHERE terminal_id = ? AND employee_no = ?",
                 (terminal_id, employee_no),
@@ -276,7 +288,7 @@ class LocalStore:
     def find_photo(self, employee_no: str) -> Optional[bytes]:
         """Foto dessa pessoa em qualquer terminal do roster: o servidor nao guarda foto, entao
         terminal novo recebe o rosto copiado de outro terminal deste zapy."""
-        with self._lock:
+        with self._lock, self._conn:
             row = self._conn.execute(
                 "SELECT jpeg FROM roster WHERE employee_no = ? AND length(jpeg) > 0 ORDER BY enrolled DESC LIMIT 1",
                 (employee_no,),
@@ -289,7 +301,7 @@ class LocalStore:
     def upsert_card_roster(self, terminal_id: str, employee_no: str, name: str, card_no: str) -> None:
         """card_no faz parte da chave (não só terminal_id+employee_no) — uma pessoa pode
         ter mais de um cartão, cada upsert mexe só na linha do cartão específico."""
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.execute(
                 """
                 INSERT INTO card_roster (terminal_id, employee_no, name, card_no, enrolled)
@@ -301,7 +313,7 @@ class LocalStore:
             self._conn.commit()
 
     def set_card_enrolled(self, terminal_id: str, employee_no: str, card_no: str, enrolled: bool) -> None:
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.execute(
                 "UPDATE card_roster SET enrolled = ? WHERE terminal_id = ? AND employee_no = ? AND card_no = ?",
                 (1 if enrolled else 0, terminal_id, employee_no, card_no),
@@ -310,7 +322,7 @@ class LocalStore:
 
     def list_card_by_terminal(self, terminal_id: str) -> list[CardRosterEntry]:
         """Pode retornar várias linhas pra um mesmo employee_no — um cartão por linha."""
-        with self._lock:
+        with self._lock, self._conn:
             rows = self._conn.execute(
                 "SELECT terminal_id, employee_no, name, card_no, enrolled FROM card_roster WHERE terminal_id = ?",
                 (terminal_id,),
@@ -323,7 +335,7 @@ class LocalStore:
     def remove_card_roster(self, terminal_id: str, employee_no: str, card_no: str) -> None:
         """Remove só o cartão específico — os outros cartões da mesma pessoa (se houver)
         continuam no roster."""
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.execute(
                 "DELETE FROM card_roster WHERE terminal_id = ? AND employee_no = ? AND card_no = ?",
                 (terminal_id, employee_no, card_no),
@@ -335,7 +347,7 @@ class LocalStore:
     def add_events(self, events: list[dict]) -> None:
         if not events:
             return
-        with self._lock:
+        with self._lock, self._conn:
             # Upsert em vez de INSERT OR IGNORE: reprocessar o mesmo dedupe_key (ex.: cursor
             # rebobinado) não duplica, e ainda preenche picture/device_name se tinham ficado
             # nulos da primeira vez (foto que falhou, ou terminal que não mandava nome ainda)
@@ -362,7 +374,7 @@ class LocalStore:
         now = now or datetime.now(_BR_TZ)
         cutoff = (now.astimezone(_BR_TZ) - timedelta(days=PICTURE_RETENTION_DAYS)).isoformat()
         now_utc = now.astimezone(timezone.utc).isoformat()
-        with self._lock:
+        with self._lock, self._conn:
             aged = self._conn.execute(
                 "UPDATE events SET picture = NULL WHERE picture IS NOT NULL AND time < ?", (cutoff,)
             ).rowcount
@@ -444,7 +456,7 @@ class LocalStore:
             params["q"] = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
         where_sql = ("WHERE " + " AND ".join(where)) if where else ""
 
-        with self._lock:
+        with self._lock, self._conn:
             total = self._conn.execute(
                 f"SELECT COUNT(*) FROM events e LEFT JOIN roster r "
                 f"ON r.terminal_id = e.terminal_id AND r.employee_no = e.employee_no {where_sql}",
@@ -461,14 +473,14 @@ class LocalStore:
         return events
 
     def get_event(self, dedupe_key: str) -> Optional[AccessEvent]:
-        with self._lock:
+        with self._lock, self._conn:
             row = self._conn.execute(f"{self._EVENT_SELECT} WHERE e.dedupe_key = ?", (dedupe_key,)).fetchone()
         return self._row_to_event(row) if row else None
 
     def list_event_terminal_ids(self) -> list[str]:
         """IDs de terminal com pelo menos um evento — pra popular o filtro por terminal
         no painel, sem depender de o terminal ainda estar cadastrado em algum lugar."""
-        with self._lock:
+        with self._lock, self._conn:
             rows = self._conn.execute("SELECT DISTINCT terminal_id FROM events").fetchall()
         return [r[0] for r in rows]
 
@@ -476,7 +488,7 @@ class LocalStore:
     # de face_terminals_store.py — o painel de Eventos precisa desse nome pra exibir) ---
 
     def set_terminal_name(self, terminal_id: str, name: str) -> None:
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.execute(
                 "INSERT INTO terminal_names (terminal_id, name) VALUES (?, ?) "
                 "ON CONFLICT(terminal_id) DO UPDATE SET name = excluded.name",
@@ -485,7 +497,7 @@ class LocalStore:
             self._conn.commit()
 
     def get_terminal_name(self, terminal_id: str) -> Optional[str]:
-        with self._lock:
+        with self._lock, self._conn:
             row = self._conn.execute(
                 "SELECT name FROM terminal_names WHERE terminal_id = ?", (terminal_id,)
             ).fetchone()
@@ -494,7 +506,7 @@ class LocalStore:
     def get_event_picture(self, dedupe_key: str) -> Optional[bytes]:
         """Foto capturada NO MOMENTO do evento (pictureURL do AcsEvent, baixada uma vez e
         persistida aqui — o device pode rotacionar/apagar o arquivo original depois)."""
-        with self._lock:
+        with self._lock, self._conn:
             row = self._conn.execute(
                 "SELECT picture FROM events WHERE dedupe_key = ?", (dedupe_key,)
             ).fetchone()
@@ -503,7 +515,7 @@ class LocalStore:
     # --- poll cursor ---
 
     def get_cursor(self, terminal_id: str) -> Optional[PollCursor]:
-        with self._lock:
+        with self._lock, self._conn:
             row = self._conn.execute(
                 "SELECT terminal_id, last_event_time, search_id FROM poll_cursor WHERE terminal_id = ?",
                 (terminal_id,),
@@ -513,7 +525,7 @@ class LocalStore:
         return PollCursor(terminal_id=row[0], last_event_time=row[1], search_id=row[2])
 
     def set_cursor(self, cursor: PollCursor) -> None:
-        with self._lock:
+        with self._lock, self._conn:
             self._conn.execute(
                 """
                 INSERT INTO poll_cursor (terminal_id, last_event_time, search_id) VALUES (?, ?, ?)

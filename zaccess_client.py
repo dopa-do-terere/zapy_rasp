@@ -143,7 +143,7 @@ def submit_controlid_event(terminal_id: str, payload: dict, remote_addr: str | N
 # aparecer na coluna "Firmware" do painel ZAccess em vez do default estático '1.0.0'
 # do model (Device.metadata.firmware nunca era atualizado, mostrava sempre o mesmo
 # valor não importa o que estivesse rodando de verdade). Bump manual a cada release.
-ZAPY_VERSION = "1.13.3"
+ZAPY_VERSION = "1.14.0"
 
 NAMESPACE = "/devices"
 HEARTBEAT_INTERVAL = 30  # telemetria periódica (liveness = ping nativo Socket.IO)
@@ -154,6 +154,49 @@ PICTURE_PURGE_INTERVAL = 3600       # retenção de fotos de evento (local_store
 FACE_EVENTS_POLL_INTERVAL = 15      # poll de eventos de reconhecimento (face:identified)
 RECONNECT_DELAY = 5
 RECONNECT_MAX_DELAY = 120
+
+
+HEALTH_INTERVAL = 300  # disco/banco/CPU para a tela Saúde do ZAccess
+
+
+def _file_size(path: str) -> int:
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
+def collect_health(db_path: str) -> dict:
+    """Saúde do Pi para `device:health-update`. Campo que não dá para ler fica de fora."""
+    import shutil
+    health: dict = {"version": ZAPY_VERSION}
+    try:
+        du = shutil.disk_usage(os.path.dirname(os.path.abspath(db_path)))
+        health["disk"] = {"total": du.total, "free": du.free}
+    except OSError:
+        pass
+    health["db"] = {"bytes": _file_size(db_path), "walBytes": _file_size(db_path + "-wal")}
+    try:
+        with open("/sys/class/thermal/thermal_zone0/temp") as f:
+            health["cpuTemp"] = round(int(f.read().strip()) / 1000, 1)
+    except (OSError, ValueError):
+        pass
+    try:
+        mem = {}
+        with open("/proc/meminfo") as f:
+            for line in f:
+                k, v = line.split(":", 1)
+                mem[k] = int(v.split()[0]) * 1024
+        total, avail = mem["MemTotal"], mem["MemAvailable"]
+        health["memoryUsage"] = {"total": total, "used": total - avail, "percent": round((total - avail) * 100 / total, 1)}
+    except (OSError, KeyError, ValueError, ZeroDivisionError):
+        pass
+    try:
+        with open("/proc/uptime") as f:
+            health["uptime"] = int(float(f.read().split()[0]))
+    except (OSError, ValueError, IndexError):
+        pass
+    return health
 
 
 def _state_from_value(value: bool) -> str:
@@ -1151,13 +1194,26 @@ def run_zaccess_client(
                         logger.info("ZAccess: retenção de fotos de evento - %s", local_store.purge_pictures())
                     except Exception:
                         logger.exception("ZAccess: falha na retenção de fotos de evento")
+                    try:
+                        logger.info("ZAccess: checkpoint do banco local - %s", local_store.checkpoint())
+                    except Exception:
+                        logger.exception("ZAccess: falha no checkpoint do banco local")
 
         def heartbeat_loop():
+            last_health = None
             while not heartbeat_stop.is_set():
+                if not sio.connected:
+                    if heartbeat_stop.wait(timeout=HEARTBEAT_INTERVAL):
+                        break
+                    continue
+                if last_health is None or time.monotonic() - last_health >= HEALTH_INTERVAL:
+                    last_health = time.monotonic()
+                    try:
+                        sio.emit("device:health-update", collect_health(local_store.db_path), namespace=NAMESPACE)
+                    except Exception as e:
+                        logger.warning("ZAccess: envio de saúde falhou - %s", e)
                 if heartbeat_stop.wait(timeout=HEARTBEAT_INTERVAL):
                     break
-                if not sio.connected:
-                    continue
                 emit_heartbeat()
 
         def input_push_loop():

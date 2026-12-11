@@ -2658,6 +2658,18 @@ class CollectHealthTest(unittest.TestCase):
         h = zaccess_client.collect_health("/nao/existe/face_agent.sqlite3")
         self.assertEqual(h["db"], {"bytes": 0, "walBytes": 0})
 
+    def test_host_stats_file_goes_in_health(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "stats.json")
+            with open(f, "w") as fh:
+                fh.write('{"trafficLimitBytes": 30, "cpus": 4}')
+            with patch.dict(os.environ, {"ZAPY_HOST_STATS_FILE": f}):
+                h = zaccess_client.collect_health(os.path.join(d, "db"))
+            with patch.dict(os.environ, {"ZAPY_HOST_STATS_FILE": os.path.join(d, "nao")}):
+                h2 = zaccess_client.collect_health(os.path.join(d, "db"))
+        self.assertEqual(h["host"], {"trafficLimitBytes": 30, "cpus": 4})
+        self.assertNotIn("host", h2)
+
 
 if __name__ == "__main__":
     unittest.main()

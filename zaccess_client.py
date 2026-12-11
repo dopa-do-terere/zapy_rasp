@@ -5,6 +5,7 @@ A conexão em si é mantida pelo ping nativo do Socket.IO; heartbeat é opcional
 Ref: https://github.com/Sys-Bernardo-Rodrigues/Projeto-ZAccess
 """
 import base64
+import json
 import os
 import logging
 import threading
@@ -143,7 +144,7 @@ def submit_controlid_event(terminal_id: str, payload: dict, remote_addr: str | N
 # aparecer na coluna "Firmware" do painel ZAccess em vez do default estático '1.0.0'
 # do model (Device.metadata.firmware nunca era atualizado, mostrava sempre o mesmo
 # valor não importa o que estivesse rodando de verdade). Bump manual a cada release.
-ZAPY_VERSION = "1.14.1"
+ZAPY_VERSION = "1.14.2"
 
 NAMESPACE = "/devices"
 HEARTBEAT_INTERVAL = 30  # telemetria periódica (liveness = ping nativo Socket.IO)
@@ -196,6 +197,14 @@ def collect_health(db_path: str) -> dict:
             health["uptime"] = int(float(f.read().split()[0]))
     except (OSError, ValueError, IndexError):
         pass
+    # Zapy em cluster: o host grava saude e trafego do mes num JSON (ver ZAPY_HOST_STATS_FILE).
+    host_file = os.environ.get("ZAPY_HOST_STATS_FILE")
+    if host_file:
+        try:
+            with open(host_file) as f:
+                health["host"] = json.load(f)
+        except (OSError, ValueError):
+            pass
     return health
 
 
